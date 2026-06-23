@@ -1,0 +1,39 @@
+spring:
+  application:
+    name: job-relay
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/taskflow}
+    username: ${SPRING_DATASOURCE_USERNAME:taskflow}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+    hikari:
+      pool-name: job-relay-pool
+      maximum-pool-size: 5
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:kafka:29092}
+    consumer:
+      group-id: ${KAFKA_CONSUMER_GROUP_ID:job-relay}
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      acks: all
+      properties:
+        enable.idempotence: true
+    listener:
+      ack-mode: manual
+
+taskflow:
+  worker-id: ${WORKER_ID:job-relay}
+  kafka:
+    topic:
+      jobs-submitted: ${KAFKA_TOPIC_JOBS_SUBMITTED:jobs.submitted}
+      jobs-processing: ${KAFKA_TOPIC_JOBS_PROCESSING:jobs.processing}
+      jobs-failed: ${KAFKA_TOPIC_JOBS_FAILED:jobs.failed}
+  relay:
+    publish-timeout-ms: ${KAFKA_PUBLISH_TIMEOUT_MS:10000}
+
+logging:
+  level:
+    root: INFO
+    com.taskflow.relay: INFO

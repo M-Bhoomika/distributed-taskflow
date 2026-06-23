@@ -1,0 +1,178 @@
+# ============================================================================
+# Distributed TaskFlow — Local Development Stack
+# ----------------------------------------------------------------------------
+# This compose file provisions the backing infrastructure required for local
+# development: PostgreSQL, Redis, and a Kafka + Zookeeper cluster.
+#
+# Application services (api, consumer, workers, frontend) are intentionally
+# NOT defined here yet — they will be added once their service images and
+# entrypoints are implemented.
+#
+# Usage:
+#   cp .env.example .env   # populate environment variables first
+#   docker compose up -d
+# ============================================================================
+
+services:
+  # --------------------------------------------------------------------------
+  # PostgreSQL — system of record for job metadata, state, and audit history.
+  # --------------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: taskflow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      # host:container — standard PostgreSQL port
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # --------------------------------------------------------------------------
+  # Redis — Celery broker/result backend, cache, and rate-limiting store.
+  # --------------------------------------------------------------------------
+  redis:
+    image: redis:7
+    container_name: taskflow-redis
+    restart: unless-stopped
+    ports:
+      # host:container — standard Redis port
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # --------------------------------------------------------------------------
+  # Zookeeper — coordination service required by the Kafka broker.
+  # --------------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    container_name: taskflow-zookeeper
+    restart: unless-stopped
+    environment:
+      # Client port Kafka uses to connect to Zookeeper
+      ZOOKEEPER_CLIENT_PORT: 2181
+      # Basic time unit (ms) used by Zookeeper for heartbeats/timeouts
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      # host:container — Zookeeper client port
+      - "2181:2181"
+
+  # --------------------------------------------------------------------------
+  # Kafka — event-streaming backbone that decouples ingestion from execution.
+  # Depends on Zookeeper for cluster coordination.
+  # --------------------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: taskflow-kafka
+    restart: unless-stopped
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Advertise both an internal (container network) and external (host) listener
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # Single-node dev cluster — replication factor must be 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    ports:
+      # host:container — external listener for host-based clients
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+
+  # --------------------------------------------------------------------------
+  # Kafka topic bootstrap — spec topics (12 partitions, RF=1 for local dev).
+  # --------------------------------------------------------------------------
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: taskflow-kafka-init
+    depends_on:
+      - kafka
+    volumes:
+      - ./scripts/kafka-init-topics.sh:/scripts/kafka-init-topics.sh:ro
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_PARTITIONS: "12"
+      KAFKA_REPLICATION_FACTOR: "1"
+    entrypoint: ["/bin/sh", "/scripts/kafka-init-topics.sh"]
+    restart: "no"
+
+  # --------------------------------------------------------------------------
+  # Job relay — Spring Boot: jobs.submitted → Postgres → jobs.processing
+  # --------------------------------------------------------------------------
+  job-relay:
+    build:
+      context: ./services/job-relay
+    container_name: taskflow-job-relay
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_JOBS_SUBMITTED: jobs.submitted
+      KAFKA_TOPIC_JOBS_PROCESSING: jobs.processing
+      KAFKA_TOPIC_JOBS_FAILED: jobs.failed
+      KAFKA_CONSUMER_GROUP_ID: job-relay
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      WORKER_ID: job-relay
+
+  # --------------------------------------------------------------------------
+  # Celery worker — executes jobs dequeued from Redis by the Kafka consumer.
+  # --------------------------------------------------------------------------
+  celery-worker:
+    build:
+      context: ./api
+    container_name: taskflow-celery-worker
+    restart: unless-stopped
+    command: ["celery", "-A", "app.celery_app", "worker", "--loglevel=info"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_JOBS_COMPLETED: jobs.completed
+      KAFKA_TOPIC_JOBS_FAILED: jobs.failed
+      WORKER_ID: celery-worker
+
+# ----------------------------------------------------------------------------
+# Named volumes — persist data across container restarts.
+# ----------------------------------------------------------------------------
+volumes:
+  postgres_data:
+  redis_data:
+  kafka_data:
